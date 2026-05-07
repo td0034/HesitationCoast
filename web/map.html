@@ -273,7 +273,10 @@ connect();
 // Hover: raycaster on the point cloud
 // -----------------------------------------------------------------------------
 const raycaster = new THREE.Raycaster();
-raycaster.params.Points.threshold = 0.45;
+// Threshold in world units: needs to cover the visual point's "hit radius."
+// At camera distance ~24 with FOV 48° and a ~770px viewport, 1 world unit
+// is about 36 pixels, so threshold 1.0 = ~36px hit radius around each point.
+raycaster.params.Points.threshold = 1.0;
 const pointer = new THREE.Vector2(-1000, -1000);
 let hoverIdx = -1;
 
