@@ -1,8 +1,13 @@
-# substrate-interp — context for Claude
+# Hesitation Coast (substrate-interp) — context for Claude
 
 ## What this project is
 
-A multi-sensory interpretability artefact: coupled audiovisual rendering of language-model internals where a single underlying per-token scalar (the projection of the residual stream onto a target direction) drives both an audio renderer and a visual renderer, with neither modality derived from the other. Methodological lineage: Tom's Organised Sound 2026 paper on state-space projection in generative audiovisual composition, and the EMERGE-funded NIME 2026 nOdes paper on multi-sensory rendering of research outcomes at community scale. The interpretive move is the same; the substrate has changed from a cellular-automaton state to a transformer activation tensor.
+The public artefact name is **Hesitation Coast**; the repo / working handle stays as `substrate-interp`. Two views of one phenomenon, both driven by the same upstream scalar (the projection of Llama-3.2-3B-Instruct's residual stream at layer 14 onto the refusal direction, per Arditi et al, 2024):
+
+- **The Tide** (live audiovisual swarm at `/`): per-generated-token scalar drives a particle field (visual) and a granular synth (audio) in parallel; audio uses a boundary kernel so it rings strongest at the model's hesitation moments. The coupled rendering is the OSO/SSP substrate-projection move applied at the API boundary.
+- **The Coast** (live-built 3D landscape at `/map`): each prompt is a point. Vertical = scalar (so the boundary lives at sea level by construction); horizontal plane = top two PCs of the residual orthogonal to the refusal direction. ~204 balanced prompts populate live in ~30s. Refusal mountains rise above sea level, compliance basins lie below, the coastline is the edge cases.
+
+Neither modality is derived from the other in either view; visual and audio (Tide) and the height-vs-plane decomposition (Coast) all read different aspects of the same scalar substrate. Methodological lineage: Tom's Organised Sound 2026 paper on state-space projection in generative audiovisual composition, and the EMERGE-funded NIME 2026 nOdes paper on multi-sensory rendering of research outcomes at community scale. The interpretive move is the same; the substrate has changed from a cellular-automaton state to a transformer activation tensor.
 
 The strategic goal is to be noticed by Anthropic interpretability and oversight researchers. Primary deliverable is a 2-3 week public artefact (web demo, 60-90 second video, open-source repo, 500-word write-up) shipped on X with cold outreach to the Fellows programme, the Anthropic Institute, or the interpretability team. The longer paper-and-user-study arc runs on top of the artefact, not before it.
 
