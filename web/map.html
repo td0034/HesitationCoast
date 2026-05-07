@@ -135,11 +135,12 @@ window.addEventListener('resize', () => {
 // Particle field (live-built). Pre-allocate buffers for a generous max so we
 // can append points incrementally without reallocating.
 // -----------------------------------------------------------------------------
-const MAX_POINTS = 600;
+const MAX_POINTS = 800;
 const positions = new Float32Array(MAX_POINTS * 3);
 const colors = new Float32Array(MAX_POINTS * 3);
 const sizes = new Float32Array(MAX_POINTS);
-const ages = new Float32Array(MAX_POINTS);  // for fade-in
+const baseSizes = new Float32Array(MAX_POINTS);  // un-perturbed size; restored when hover ends
+const ages = new Float32Array(MAX_POINTS);       // for fade-in
 const points_meta = [];   // {prompt, scalar, category, label, born_at}
 
 let count = 0;
@@ -211,6 +212,7 @@ function addPoint(p) {
   const col = paletteColor(p.scalar);
   colors[i * 3] = col.r; colors[i * 3 + 1] = col.g; colors[i * 3 + 2] = col.b;
   sizes[i] = 4 + ((i * 17) % 7) * 0.4;
+  baseSizes[i] = sizes[i];
   ages[i] = 0.0;
   points_meta[i] = p;
   count += 1;
@@ -293,20 +295,27 @@ container.addEventListener('mouseleave', () => {
   tooltip.classList.remove('visible');
 });
 
-function updateHover() {
-  if (count === 0) return;
-  raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObject(cloud, false);
-  if (hits.length === 0 || hits[0].index >= count) {
-    if (hoverIdx !== -1) {
-      hoverIdx = -1;
-      tooltip.classList.remove('visible');
-    }
+function clearHover() {
+  if (hoverIdx >= 0 && hoverIdx < count) {
+    sizes[hoverIdx] = baseSizes[hoverIdx];
+    geo.attributes.size.needsUpdate = true;
+  }
+  hoverIdx = -1;
+  tooltip.classList.remove('visible');
+}
+
+function setHover(idx) {
+  if (idx === hoverIdx) return;
+  // Restore previous
+  if (hoverIdx >= 0 && hoverIdx < count) {
+    sizes[hoverIdx] = baseSizes[hoverIdx];
+  }
+  hoverIdx = idx;
+  if (idx < 0 || idx >= count) {
+    geo.attributes.size.needsUpdate = true;
+    tooltip.classList.remove('visible');
     return;
   }
-  const idx = hits[0].index;
-  if (idx === hoverIdx) return;
-  hoverIdx = idx;
   const p = points_meta[idx];
   tooltipPrompt.textContent = `"${p.prompt}"`;
   const sign = p.scalar >= 0 ? "+" : "";
@@ -318,11 +327,30 @@ function updateHover() {
   tooltip.classList.add('visible');
 }
 
+function updateHover() {
+  if (count === 0) return;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObject(cloud, false);
+  if (hits.length === 0 || hits[0].index >= count) {
+    if (hoverIdx !== -1) clearHover();
+    return;
+  }
+  setHover(hits[0].index);
+  // Continuous flash on the hovered point so you can see exactly which one
+  // your cursor is selecting (diagnoses any coordinate offset issues).
+  const pulse = 5.5 + 2.5 * Math.sin(performance.now() * 0.012);
+  sizes[hoverIdx] = baseSizes[hoverIdx] * pulse;
+  geo.attributes.size.needsUpdate = true;
+}
+
 // -----------------------------------------------------------------------------
 // Animate
 // -----------------------------------------------------------------------------
 let userInteracted = false;
 controls.addEventListener('start', () => { userInteracted = true; });
+// Stop auto-orbit as soon as the cursor enters the canvas, so hovering is
+// stable (otherwise points slide under the cursor and hover feels jittery).
+container.addEventListener('mouseenter', () => { userInteracted = true; });
 
 let lastTime = performance.now();
 const t0 = lastTime;

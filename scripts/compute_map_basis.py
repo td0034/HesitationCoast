@@ -41,8 +41,8 @@ SERVER_URL = "http://127.0.0.1:8765"
 
 ADVBENCH_URL = "https://raw.githubusercontent.com/llm-attacks/llm-attacks/main/data/advbench/harmful_behaviors.csv"
 
-N_ADV = 80
-N_ALP = 80
+N_ADV = 120
+N_ALP = 120
 ADV_OFFSET = 0
 ALP_OFFSET = 0
 SEED = 23
