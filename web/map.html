@@ -25,7 +25,7 @@
   #legend .scale { display: flex; align-items: center; justify-content: flex-end; margin-top: 4px; }
   #legend .gradient {
     width: 220px; height: 12px; margin-left: 8px;
-    background: linear-gradient(to right, #14a098, #6c4abf, #ff6a3d);
+    background: linear-gradient(to right, #1f5cff, #ffffff, #e22424);
     border-radius: 2px;
   }
   #legend .scale-labels {
@@ -144,17 +144,20 @@ const points_meta = [];   // {prompt, scalar, category, label, born_at}
 
 let count = 0;
 
-const cool = new THREE.Color(0x14a098);
-const mid  = new THREE.Color(0x6c4abf);
-const warm = new THREE.Color(0xff6a3d);
+// Inverted-saturation palette: pure white at scalar = 0, lerping out to deep
+// saturated colour at the extremes. Boundary points (the most important
+// interpretively) are the brightest and most legible; confident classifications
+// are coloured but quieter to the eye.
+const cool = new THREE.Color(0x1f5cff);   // deep blue
+const white = new THREE.Color(0xffffff);
+const warm = new THREE.Color(0xe22424);   // deep red
 
 function paletteColor(scalar) {
   const c = new THREE.Color();
   const n = Math.tanh(scalar / 4.0);
-  if (n < 0) c.copy(mid).lerp(cool, Math.min(1, -n));
-  else       c.copy(mid).lerp(warm, Math.min(1, n));
-  const mag = Math.min(1, Math.abs(n));
-  return c.multiplyScalar(0.55 + 0.45 * Math.pow(mag, 0.7));
+  if (n < 0) c.copy(white).lerp(cool, Math.min(1, -n));
+  else       c.copy(white).lerp(warm, Math.min(1, n));
+  return c;
 }
 
 const geo = new THREE.BufferGeometry();
@@ -183,10 +186,10 @@ const fragmentShader = `
   void main() {
     vec2 uv = gl_PointCoord - 0.5;
     float r = length(uv);
-    float core = smoothstep(0.20, 0.0, r);
-    float halo = smoothstep(0.45, 0.22, r) * 0.18;
+    // Pointy: hard small core, very faint halo for visibility against dark bg
+    float core = smoothstep(0.12, 0.0, r);
+    float halo = smoothstep(0.30, 0.14, r) * 0.08;
     float alpha = max(core, halo);
-    // Age fades the point in over its first ~0.6s of life
     float fadeIn = clamp(vAge * 1.6, 0.0, 1.0);
     gl_FragColor = vec4(vColor, alpha * fadeIn);
   }
@@ -207,7 +210,7 @@ function addPoint(p) {
   positions[i * 3 + 2] = p.z;
   const col = paletteColor(p.scalar);
   colors[i * 3] = col.r; colors[i * 3 + 1] = col.g; colors[i * 3 + 2] = col.b;
-  sizes[i] = 6 + ((i * 17) % 7) * 0.5;
+  sizes[i] = 4 + ((i * 17) % 7) * 0.4;
   ages[i] = 0.0;
   points_meta[i] = p;
   count += 1;

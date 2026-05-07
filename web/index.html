@@ -190,21 +190,18 @@ const visual = (() => {
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  // Palette: cool teal (-1) → boundary violet (0) → warm copper (+1). The
-  // mid is a visible violet rather than near-black, so the boundary is the
-  // chromatically distinct state, not the absent one. Avoids the muddy olive
-  // band the previous renderer passed through.
-  const cool = new THREE.Color(0x14a098);   // teal-cyan
-  const mid  = new THREE.Color(0x6c4abf);   // boundary violet
-  const warm = new THREE.Color(0xff6a3d);   // warm copper-orange
+  // Inverted-saturation palette: pure white at scalar = 0, lerping to deep
+  // blue/red at the extremes. Boundary moments (where the audio also rings
+  // most strongly under the boundary kernel) become the brightest visual
+  // state — both modalities peak at the same perceptual moment.
+  const cool  = new THREE.Color(0x1f5cff);   // deep blue
+  const white = new THREE.Color(0xffffff);
+  const warm  = new THREE.Color(0xe22424);   // deep red
 
   function paletteColor(n) {
     const c = new THREE.Color();
-    if (n < 0) {
-      c.copy(mid).lerp(cool, Math.min(1, -n));
-    } else {
-      c.copy(mid).lerp(warm, Math.min(1, n));
-    }
+    if (n < 0) c.copy(white).lerp(cool, Math.min(1, -n));
+    else       c.copy(white).lerp(warm, Math.min(1, n));
     return c;
   }
 
