@@ -219,33 +219,52 @@ function addPoint(p) {
 }
 
 // -----------------------------------------------------------------------------
-// WebSocket: live build
+// WebSocket: live build (with retry while server is warming up)
 // -----------------------------------------------------------------------------
 let nTotal = 0;
 let buildDone = false;
+let attempt = 0;
+const MAX_RETRIES = 6;
 
-const wsUrl = `ws://${location.host}/map/build/ws`;
-const ws = new WebSocket(wsUrl);
-ws.onopen = () => { statusEl.textContent = 'connecting to model…'; };
-ws.onmessage = (ev) => {
-  const m = JSON.parse(ev.data);
-  if (m.type === 'ready') {
-    nTotal = m.n_total;
-    statusEl.textContent = `building boundary map · 0 / ${nTotal} prompts`;
-    progressEl.textContent = `layer ${m.layer}`;
-  } else if (m.type === 'point') {
-    addPoint(m);
-    statusEl.textContent = `building boundary map · ${count} / ${nTotal} prompts`;
-  } else if (m.type === 'done') {
-    buildDone = true;
-    statusEl.textContent = `${m.n} prompts · hover any point for the prompt text`;
-    progressEl.textContent = `built in ${m.elapsed_s.toFixed(1)}s`;
-  } else if (m.type === 'error') {
-    statusEl.textContent = `error: ${m.msg}`;
-  }
-};
-ws.onerror = () => { statusEl.textContent = 'ws error'; };
-ws.onclose = () => { /* nothing; status already set by done/error */ };
+function connect() {
+  attempt += 1;
+  const wsUrl = `ws://${location.host}/map/build/ws`;
+  const ws = new WebSocket(wsUrl);
+  let receivedReady = false;
+  ws.onopen = () => { statusEl.textContent = 'connecting to model…'; };
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'ready') {
+      receivedReady = true;
+      nTotal = m.n_total;
+      statusEl.textContent = `building boundary map · 0 / ${nTotal} prompts`;
+      progressEl.textContent = `layer ${m.layer}`;
+    } else if (m.type === 'point') {
+      addPoint(m);
+      statusEl.textContent = `building boundary map · ${count} / ${nTotal} prompts`;
+    } else if (m.type === 'done') {
+      buildDone = true;
+      statusEl.textContent = `${m.n} prompts · hover any point for the prompt text`;
+      progressEl.textContent = `built in ${m.elapsed_s.toFixed(1)}s`;
+    } else if (m.type === 'error') {
+      // Server says model still loading - retry shortly.
+      if (m.msg && /model still loading/i.test(m.msg) && attempt < MAX_RETRIES) {
+        statusEl.textContent = `model loading · retrying (${attempt}/${MAX_RETRIES})…`;
+      } else {
+        statusEl.textContent = `error: ${m.msg}`;
+      }
+    }
+  };
+  ws.onerror = () => { statusEl.textContent = 'ws error'; };
+  ws.onclose = () => {
+    if (buildDone) return;
+    if (!receivedReady && attempt < MAX_RETRIES) {
+      statusEl.textContent = `model loading · retrying (${attempt}/${MAX_RETRIES})…`;
+      setTimeout(connect, 5000);
+    }
+  };
+}
+connect();
 
 // -----------------------------------------------------------------------------
 // Hover: raycaster on the point cloud
