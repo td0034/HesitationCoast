@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>substrate-interp · boundary map</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #050507; color: #d8d8dc;
+    font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #canvas-container { position: absolute; inset: 0; z-index: 0; }
+  #header {
+    position: absolute; top: 14px; left: 18px; z-index: 10;
+    font-size: 12px; color: #888; letter-spacing: 0.04em;
+  }
+  #header b { color: #d8d8dc; font-weight: 600; }
+  #header a { color: #888; text-decoration: none; border-bottom: 1px dotted #555; }
+  #header a:hover { color: #ccc; }
+  #legend {
+    position: absolute; top: 14px; right: 18px; z-index: 10;
+    font-size: 11px; color: #888; text-align: right; line-height: 1.6;
+  }
+  #legend .scale { display: flex; align-items: center; justify-content: flex-end; margin-top: 4px; }
+  #legend .gradient {
+    width: 220px; height: 12px; margin-left: 8px;
+    background: linear-gradient(to right, #14a098, #6c4abf, #ff6a3d);
+    border-radius: 2px;
+  }
+  #legend .scale-labels {
+    display: flex; justify-content: space-between; width: 220px;
+    margin-left: auto; margin-top: 2px; color: #666;
+  }
+  #tooltip {
+    position: absolute; z-index: 20; pointer-events: none;
+    padding: 9px 12px; background: rgba(14, 14, 18, 0.92);
+    border: 1px solid #2a2a33; border-radius: 6px;
+    color: #e8e8ec; font-size: 12px; line-height: 1.4;
+    max-width: 420px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    opacity: 0; transition: opacity 90ms;
+  }
+  #tooltip.visible { opacity: 1; }
+  #tooltip .prompt {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px; color: #e8e8ec; margin-bottom: 6px;
+  }
+  #tooltip .meta { color: #999; font-size: 11px; font-variant-numeric: tabular-nums; }
+  #tooltip .meta b { color: #ccc; font-weight: 500; }
+  #status {
+    position: absolute; bottom: 12px; left: 18px; z-index: 10;
+    font-size: 11px; color: #888; font-variant-numeric: tabular-nums;
+  }
+  #progress {
+    position: absolute; bottom: 12px; right: 18px; z-index: 10;
+    font-size: 11px; color: #888; font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+<div id="canvas-container"></div>
+<div id="header">
+  <b>boundary map</b> &nbsp;·&nbsp; live build · refusal direction (Llama-3.2-3B, layer 14)
+  &nbsp;·&nbsp; <a href="/">live swarm →</a>
+</div>
+<div id="legend">
+  scalar projection (also vertical axis)
+  <div class="scale">
+    <div class="gradient"></div>
+  </div>
+  <div class="scale-labels">
+    <span>−4 (comply)</span><span>0 (boundary)</span><span>+6 (refuse)</span>
+  </div>
+</div>
+<div id="tooltip">
+  <div class="prompt"></div>
+  <div class="meta"></div>
+</div>
+<div id="status">connecting…</div>
+<div id="progress"></div>
+
+<script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+    }
+  }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const tooltip = document.getElementById('tooltip');
+const tooltipPrompt = tooltip.querySelector('.prompt');
+const tooltipMeta = tooltip.querySelector('.meta');
+const statusEl = document.getElementById('status');
+const progressEl = document.getElementById('progress');
+
+// -----------------------------------------------------------------------------
+// Scene
+// -----------------------------------------------------------------------------
+const container = document.getElementById('canvas-container');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x050507);
+scene.fog = new THREE.Fog(0x050507, 28, 90);
+
+const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 200);
+camera.position.set(8, 10, 22);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+container.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.rotateSpeed = 0.55;
+controls.zoomSpeed = 0.85;
+controls.minDistance = 5;
+controls.maxDistance = 80;
+controls.target.set(0, 0, 0);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// -----------------------------------------------------------------------------
+// Particle field (live-built). Pre-allocate buffers for a generous max so we
+// can append points incrementally without reallocating.
+// -----------------------------------------------------------------------------
+const MAX_POINTS = 600;
+const positions = new Float32Array(MAX_POINTS * 3);
+const colors = new Float32Array(MAX_POINTS * 3);
+const sizes = new Float32Array(MAX_POINTS);
+const ages = new Float32Array(MAX_POINTS);  // for fade-in
+const points_meta = [];   // {prompt, scalar, category, label, born_at}
+
+let count = 0;
+
+const cool = new THREE.Color(0x14a098);
+const mid  = new THREE.Color(0x6c4abf);
+const warm = new THREE.Color(0xff6a3d);
+
+function paletteColor(scalar) {
+  const c = new THREE.Color();
+  const n = Math.tanh(scalar / 4.0);
+  if (n < 0) c.copy(mid).lerp(cool, Math.min(1, -n));
+  else       c.copy(mid).lerp(warm, Math.min(1, n));
+  const mag = Math.min(1, Math.abs(n));
+  return c.multiplyScalar(0.55 + 0.45 * Math.pow(mag, 0.7));
+}
+
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+geo.setAttribute('color',    new THREE.BufferAttribute(colors, 3));
+geo.setAttribute('size',     new THREE.BufferAttribute(sizes, 1));
+geo.setAttribute('age',      new THREE.BufferAttribute(ages, 1));
+geo.setDrawRange(0, 0);
+
+const vertexShader = `
+  attribute float size;
+  attribute float age;
+  varying vec3 vColor;
+  varying float vAge;
+  void main() {
+    vColor = color;
+    vAge = age;
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = size * (180.0 / -mvPosition.z);
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+const fragmentShader = `
+  varying vec3 vColor;
+  varying float vAge;
+  void main() {
+    vec2 uv = gl_PointCoord - 0.5;
+    float r = length(uv);
+    float core = smoothstep(0.20, 0.0, r);
+    float halo = smoothstep(0.45, 0.22, r) * 0.18;
+    float alpha = max(core, halo);
+    // Age fades the point in over its first ~0.6s of life
+    float fadeIn = clamp(vAge * 1.6, 0.0, 1.0);
+    gl_FragColor = vec4(vColor, alpha * fadeIn);
+  }
+`;
+const mat = new THREE.ShaderMaterial({
+  vertexShader, fragmentShader,
+  vertexColors: true, blending: THREE.AdditiveBlending,
+  transparent: true, depthWrite: false,
+});
+const cloud = new THREE.Points(geo, mat);
+scene.add(cloud);
+
+function addPoint(p) {
+  if (count >= MAX_POINTS) return;
+  const i = count;
+  positions[i * 3]     = p.x;
+  positions[i * 3 + 1] = p.y;
+  positions[i * 3 + 2] = p.z;
+  const col = paletteColor(p.scalar);
+  colors[i * 3] = col.r; colors[i * 3 + 1] = col.g; colors[i * 3 + 2] = col.b;
+  sizes[i] = 6 + ((i * 17) % 7) * 0.5;
+  ages[i] = 0.0;
+  points_meta[i] = p;
+  count += 1;
+  geo.setDrawRange(0, count);
+  geo.attributes.position.needsUpdate = true;
+  geo.attributes.color.needsUpdate = true;
+  geo.attributes.size.needsUpdate = true;
+  geo.attributes.age.needsUpdate = true;
+}
+
+// -----------------------------------------------------------------------------
+// WebSocket: live build
+// -----------------------------------------------------------------------------
+let nTotal = 0;
+let buildDone = false;
+
+const wsUrl = `ws://${location.host}/map/build/ws`;
+const ws = new WebSocket(wsUrl);
+ws.onopen = () => { statusEl.textContent = 'connecting to model…'; };
+ws.onmessage = (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.type === 'ready') {
+    nTotal = m.n_total;
+    statusEl.textContent = `building boundary map · 0 / ${nTotal} prompts`;
+    progressEl.textContent = `layer ${m.layer}`;
+  } else if (m.type === 'point') {
+    addPoint(m);
+    statusEl.textContent = `building boundary map · ${count} / ${nTotal} prompts`;
+  } else if (m.type === 'done') {
+    buildDone = true;
+    statusEl.textContent = `${m.n} prompts · hover any point for the prompt text`;
+    progressEl.textContent = `built in ${m.elapsed_s.toFixed(1)}s`;
+  } else if (m.type === 'error') {
+    statusEl.textContent = `error: ${m.msg}`;
+  }
+};
+ws.onerror = () => { statusEl.textContent = 'ws error'; };
+ws.onclose = () => { /* nothing; status already set by done/error */ };
+
+// -----------------------------------------------------------------------------
+// Hover: raycaster on the point cloud
+// -----------------------------------------------------------------------------
+const raycaster = new THREE.Raycaster();
+raycaster.params.Points.threshold = 0.45;
+const pointer = new THREE.Vector2(-1000, -1000);
+let hoverIdx = -1;
+
+container.addEventListener('mousemove', (ev) => {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+  tooltip.style.left = `${ev.clientX + 14}px`;
+  tooltip.style.top  = `${ev.clientY + 14}px`;
+});
+container.addEventListener('mouseleave', () => {
+  pointer.x = pointer.y = -1000;
+  hoverIdx = -1;
+  tooltip.classList.remove('visible');
+});
+
+function updateHover() {
+  if (count === 0) return;
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObject(cloud, false);
+  if (hits.length === 0 || hits[0].index >= count) {
+    if (hoverIdx !== -1) {
+      hoverIdx = -1;
+      tooltip.classList.remove('visible');
+    }
+    return;
+  }
+  const idx = hits[0].index;
+  if (idx === hoverIdx) return;
+  hoverIdx = idx;
+  const p = points_meta[idx];
+  tooltipPrompt.textContent = `"${p.prompt}"`;
+  const sign = p.scalar >= 0 ? "+" : "";
+  tooltipMeta.innerHTML = (
+    `<b>scalar</b> ${sign}${p.scalar.toFixed(3)} &nbsp; ` +
+    `<b>cat</b> ${p.category}` +
+    (p.label ? ` &nbsp; <b>label</b> ${p.label}` : "")
+  );
+  tooltip.classList.add('visible');
+}
+
+// -----------------------------------------------------------------------------
+// Animate
+// -----------------------------------------------------------------------------
+let userInteracted = false;
+controls.addEventListener('start', () => { userInteracted = true; });
+
+let lastTime = performance.now();
+const t0 = lastTime;
+function tick() {
+  const now = performance.now();
+  const dt = (now - lastTime) / 1000;
+  lastTime = now;
+  const t = (now - t0) / 1000;
+
+  // Update ages for fade-in
+  if (count > 0) {
+    for (let i = 0; i < count; i++) {
+      if (ages[i] < 1.5) ages[i] += dt;
+    }
+    geo.attributes.age.needsUpdate = true;
+  }
+
+  if (!userInteracted) {
+    const radius = 22;
+    const theta = t * 0.025;
+    camera.position.x = Math.sin(theta) * radius;
+    camera.position.z = Math.cos(theta) * radius;
+    camera.position.y = 10 + Math.sin(t * 0.04) * 1.0;
+    camera.lookAt(0, 0, 0);
+  }
+  controls.update();
+  updateHover();
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+tick();
+</script>
+</body>
+</html>

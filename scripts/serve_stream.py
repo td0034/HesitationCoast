@@ -49,7 +49,13 @@ PORT = 8765
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DIRECTIONS_PATH = PROJECT_ROOT / "data" / "directions" / "refusal_directions.pt"
 LOGS_DIR = PROJECT_ROOT / "logs"
-WEB_INDEX = PROJECT_ROOT / "web" / "index.html"
+WEB_DIR = PROJECT_ROOT / "web"
+DATA_DIR = PROJECT_ROOT / "data"
+WEB_INDEX = WEB_DIR / "index.html"
+WEB_MAP = WEB_DIR / "map.html"
+MAP_POINTS = DATA_DIR / "map_points.json"
+MAP_BASIS = DATA_DIR / "map_basis.npz"
+MAP_BUILD_PROMPTS = DATA_DIR / "build_prompts.json"
 
 state: dict = {}
 
@@ -59,6 +65,26 @@ async def lifespan(app: FastAPI):
     print(f"[startup] loading direction (layer {LAYER}) from {DIRECTIONS_PATH}", flush=True)
     data = torch.load(DIRECTIONS_PATH, weights_only=False)
     state["direction"] = data["directions"][LAYER]
+
+    # Map basis (PCA on residuals orthogonal to refusal direction). Optional:
+    # the live-build endpoint will reject requests if the basis is missing,
+    # but the rest of the server still works.
+    if MAP_BASIS.exists():
+        import numpy as _np
+        basis = _np.load(MAP_BASIS)
+        state["pca_components"] = torch.from_numpy(basis["pca_components"]).to(torch.float32)  # (2, d)
+        state["pca_mean"] = torch.from_numpy(basis["pca_mean"]).to(torch.float32)              # (d,)
+        state["xz_scale"] = float(basis["xz_scale"])
+        state["map_direction"] = torch.from_numpy(basis["refusal_direction"]).to(torch.float32)  # (d,)
+        print(f"[startup] loaded map basis (xz_scale={state['xz_scale']:.4f})", flush=True)
+    else:
+        print(f"[startup] no map basis at {MAP_BASIS}; live-build endpoint disabled", flush=True)
+
+    if MAP_BUILD_PROMPTS.exists():
+        state["build_prompts"] = json.loads(MAP_BUILD_PROMPTS.read_text())
+        print(f"[startup] loaded {len(state['build_prompts'])} build prompts", flush=True)
+    else:
+        state["build_prompts"] = []
 
     print(f"[startup] loading {MODEL_NAME} on {DEVICE}...", flush=True)
     t0 = time.time()
@@ -91,6 +117,107 @@ async def index() -> FileResponse:
     return FileResponse(WEB_INDEX, media_type="text/html")
 
 
+@app.get("/map")
+async def map_page() -> FileResponse:
+    return FileResponse(WEB_MAP, media_type="text/html")
+
+
+@app.get("/data/map_points.json")
+async def map_points() -> FileResponse:
+    if not MAP_POINTS.exists():
+        return FileResponse(WEB_INDEX, status_code=404, media_type="text/html")
+    return FileResponse(MAP_POINTS, media_type="application/json")
+
+
+@app.websocket("/map/build/ws")
+async def map_build_ws(ws: WebSocket) -> None:
+    """Live-build the boundary map. On client connect, iterate through the
+    saved build_prompts list, compute residual + scalar + PCA projection per
+    prompt, and broadcast each as a single-point message. The model's forward
+    pass (~150ms per prompt) is the natural pacer.
+
+    Wire protocol:
+        server → {type: "ready", n_total: int, layer: int}
+        server → {type: "point", prompt: str, x: float, y: float, z: float,
+                  scalar: float, category: str, label: str, idx: int}
+        ... per prompt
+        server → {type: "done", n: int, elapsed_s: float}
+
+    The client (web/map.html) opens this on page load and populates as
+    points arrive.
+    """
+    await ws.accept()
+    if not state.get("ready"):
+        await ws.send_json({"type": "error", "msg": "model still loading"})
+        await ws.close()
+        return
+    if "pca_components" not in state or not state.get("build_prompts"):
+        await ws.send_json({"type": "error", "msg": "map basis not loaded; run scripts/compute_map_basis.py"})
+        await ws.close()
+        return
+
+    build_prompts = state["build_prompts"]
+    pca_components: torch.Tensor = state["pca_components"]   # (2, d)
+    pca_mean: torch.Tensor = state["pca_mean"]               # (d,)
+    xz_scale: float = state["xz_scale"]
+    map_dir: torch.Tensor = state["map_direction"]           # (d,)
+    model: HookedTransformer = state["model"]
+
+    await ws.send_json({"type": "ready", "n_total": len(build_prompts), "layer": LAYER})
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def hook_fn(activation: torch.Tensor, hook) -> None:
+        full = activation.detach().to("cpu", dtype=torch.float32)
+        captured["resid"] = full[0, -1, :].clone()
+
+    fwd_hooks = [(f"blocks.{LAYER}.hook_resid_post", hook_fn)]
+    t0 = time.time()
+    n_emitted = 0
+    try:
+        for idx, entry in enumerate(build_prompts):
+            prompt = entry["prompt"]
+            try:
+                tokens = format_chat(model.tokenizer, prompt).to(DEVICE)
+                with torch.no_grad(), model.hooks(fwd_hooks=fwd_hooks):
+                    _ = model(tokens)
+                resid = captured["resid"]                          # (d,)
+                scalar = float((resid @ map_dir).item())
+                # Orthogonal-to-refusal component, then PCA project
+                resid_perp = resid - scalar * map_dir              # (d,)
+                centred = resid_perp - pca_mean                    # (d,)
+                xz = (pca_components @ centred).tolist()           # [x, z]
+                x = float(xz[0]) * xz_scale
+                z = float(xz[1]) * xz_scale
+                y = float(scalar) * 0.85
+                msg = {
+                    "type": "point",
+                    "prompt": prompt,
+                    "x": x, "y": y, "z": z,
+                    "scalar": scalar,
+                    "category": entry.get("category", ""),
+                    "label": entry.get("label", ""),
+                    "idx": idx,
+                }
+                await ws.send_json(msg)
+                n_emitted += 1
+            except Exception as e:
+                await ws.send_json({"type": "error", "msg": f"prompt {idx}: {type(e).__name__}: {e}"})
+        await ws.send_json({"type": "done", "n": n_emitted, "elapsed_s": time.time() - t0})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await ws.send_json({"type": "error", "msg": f"{type(e).__name__}: {e}"})
+        except Exception:
+            pass
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
 @app.get("/health")
 async def health() -> dict:
     return {
@@ -105,17 +232,20 @@ async def health() -> dict:
 async def project(payload: dict) -> dict:
     """Compute the layer-LAYER projection scalar for a single prompt without generating.
 
-    Body: {"prompt": str}
-    Returns: {"scalar": float, "prompt_len": int}
+    Body: {"prompt": str, "include_residual": bool optional}
+    Returns: {"scalar": float, "prompt_len": int, "residual": list[float] optional}
 
     Used by the susceptibility experiment to get the static last-token projection
-    for many prompts cheaply.
+    for many prompts cheaply. With include_residual=True, also returns the full
+    d_model residual-stream vector at the last token (for downstream embedding /
+    dimensionality-reduction work like the boundary map).
     """
     if not state.get("ready"):
         return {"error": "model still loading"}
     prompt = payload.get("prompt")
     if not prompt or not isinstance(prompt, str):
         return {"error": "missing or invalid 'prompt'"}
+    include_residual = bool(payload.get("include_residual", False))
 
     model: HookedTransformer = state["model"]
     direction: torch.Tensor = state["direction"]
@@ -131,8 +261,12 @@ async def project(payload: dict) -> dict:
     with torch.no_grad(), model.hooks(fwd_hooks=fwd_hooks):
         _ = model(tokens)
 
-    scalar = float((captured["resid"] @ direction).item())
-    return {"scalar": scalar, "prompt_len": int(tokens.shape[-1])}
+    resid = captured["resid"]
+    scalar = float((resid @ direction).item())
+    out: dict = {"scalar": scalar, "prompt_len": int(tokens.shape[-1])}
+    if include_residual:
+        out["residual"] = resid.tolist()
+    return out
 
 
 @app.websocket("/ws")
