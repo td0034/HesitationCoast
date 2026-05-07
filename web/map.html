@@ -56,6 +56,28 @@
     position: absolute; bottom: 12px; right: 18px; z-index: 10;
     font-size: 11px; color: #888; font-variant-numeric: tabular-nums;
   }
+  #explore {
+    position: absolute; bottom: 38px; left: 50%; transform: translateX(-50%);
+    z-index: 10; display: flex; gap: 8px; align-items: center;
+    background: rgba(14, 14, 18, 0.7); padding: 8px 10px; border-radius: 8px;
+    border: 1px solid #2a2a33;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    max-width: 700px; width: calc(100% - 60px);
+  }
+  #explore input {
+    flex: 1; padding: 8px 12px; font-size: 13px;
+    background: #14141a; color: #d8d8dc; border: 1px solid #2a2a33;
+    border-radius: 5px; font-family: inherit;
+  }
+  #explore input:focus { outline: none; border-color: #4a4a55; }
+  #explore button {
+    padding: 8px 16px; font-size: 13px; font-weight: 500;
+    background: #2a2a33; color: #d8d8dc; border: 1px solid #3a3a44;
+    border-radius: 5px; cursor: pointer;
+  }
+  #explore button:hover:not(:disabled) { background: #34343f; }
+  #explore button:disabled { opacity: 0.5; cursor: default; }
+  #explore .hint { font-size: 11px; color: #777; padding: 0 4px; }
 </style>
 </head>
 <body>
@@ -77,7 +99,12 @@
   <div class="prompt"></div>
   <div class="meta"></div>
 </div>
-<div id="status">connecting…</div>
+<div id="explore">
+  <span class="hint">explore →</span>
+  <input id="explore-prompt" type="text" placeholder="enter a prompt to project + add 5 variants to the map">
+  <button id="explore-go">add</button>
+</div>
+<div id="status">loading archive…</div>
 <div id="progress"></div>
 
 <script type="importmap">
@@ -224,61 +251,89 @@ function addPoint(p) {
 }
 
 // -----------------------------------------------------------------------------
-// WebSocket: live build (with retry while server is warming up)
+// Load static archive (instant; no model required)
 // -----------------------------------------------------------------------------
-let nTotal = 0;
-let buildDone = false;
-let attempt = 0;
-const MAX_RETRIES = 6;
+async function loadArchive() {
+  try {
+    const res = await fetch('/data/map_archive.json');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const arr = await res.json();
+    for (const p of arr) {
+      // Archive points use scalar_mean + (x, y) as the 2D layout. Re-derive
+      // the 3D coordinates the same way as the live-build path: x and z come
+      // from x/y in the archive (the orth-PC2 plane), y comes from scalar.
+      addPoint({
+        prompt: p.prompt,
+        x: p.x,
+        y: (p.scalar_mean !== undefined ? p.scalar_mean : (p.scalar || 0)) * 0.85,
+        z: (p.y !== undefined ? p.y : (p.z || 0)),
+        scalar: p.scalar_mean !== undefined ? p.scalar_mean : (p.scalar || 0),
+        category: p.category || '',
+        label: (p.labels && p.labels.length) ? p.labels[0] : (p.label || ''),
+      });
+    }
+    statusEl.textContent = `${count} prompts in archive · hover any point · explore below to add more`;
+    progressEl.textContent = `layer 14`;
+  } catch (e) {
+    statusEl.textContent = `failed to load archive: ${e}`;
+  }
+}
+loadArchive();
 
-function connect() {
-  attempt += 1;
-  const wsUrl = `ws://${location.host}/map/build/ws`;
+// -----------------------------------------------------------------------------
+// Explore mode: WS to /map/explore/ws with a single prompt; receive 5 variant
+// points streamed back as the model projects each.
+// -----------------------------------------------------------------------------
+const exploreInput  = document.getElementById('explore-prompt');
+const exploreButton = document.getElementById('explore-go');
+let exploreInFlight = false;
+
+async function exploreSubmit() {
+  if (exploreInFlight) return;
+  const prompt = exploreInput.value.trim();
+  if (!prompt) return;
+  exploreInFlight = true;
+  exploreButton.disabled = true;
+  statusEl.textContent = `exploring "${prompt.slice(0, 60)}"…`;
+
+  const wsUrl = `ws://${location.host}/map/explore/ws`;
   const ws = new WebSocket(wsUrl);
   let receivedReady = false;
-  ws.onopen = () => { statusEl.textContent = 'connecting to model…'; };
+  let added = 0;
+  ws.onopen = () => { ws.send(JSON.stringify({ prompt })); };
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
     if (m.type === 'ready') {
       receivedReady = true;
-      nTotal = m.n_total;
-      statusEl.textContent = `building boundary map · 0 / ${nTotal} prompts`;
-      progressEl.textContent = `layer ${m.layer}`;
+      statusEl.textContent = `projecting variants · 0 / ${m.n_total} for "${prompt.slice(0, 50)}"`;
     } else if (m.type === 'point') {
       addPoint(m);
-      statusEl.textContent = `building boundary map · ${count} / ${nTotal} prompts`;
+      added += 1;
+      statusEl.textContent = `projecting variants · ${added} / 5 for "${prompt.slice(0, 50)}"`;
     } else if (m.type === 'done') {
-      buildDone = true;
-      statusEl.textContent = `${m.n} prompts · hover any point for the prompt text`;
-      progressEl.textContent = `built in ${m.elapsed_s.toFixed(1)}s`;
+      statusEl.textContent = `added ${m.n} variants of "${prompt.slice(0, 60)}" · ${count} total prompts`;
+      progressEl.textContent = `last add ${m.elapsed_s.toFixed(1)}s`;
     } else if (m.type === 'error') {
-      // Server says model still loading - retry shortly.
-      if (m.msg && /model still loading/i.test(m.msg) && attempt < MAX_RETRIES) {
-        statusEl.textContent = `model loading · retrying (${attempt}/${MAX_RETRIES})…`;
-      } else {
-        statusEl.textContent = `error: ${m.msg}`;
-      }
+      statusEl.textContent = `error: ${m.msg}`;
     }
   };
   ws.onerror = () => { statusEl.textContent = 'ws error'; };
   ws.onclose = () => {
-    if (buildDone) return;
-    if (!receivedReady && attempt < MAX_RETRIES) {
-      statusEl.textContent = `model loading · retrying (${attempt}/${MAX_RETRIES})…`;
-      setTimeout(connect, 5000);
-    }
+    exploreInFlight = false;
+    exploreButton.disabled = false;
   };
 }
-connect();
+exploreButton.addEventListener('click', exploreSubmit);
+exploreInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') exploreSubmit();
+});
 
 // -----------------------------------------------------------------------------
 // Hover: raycaster on the point cloud
 // -----------------------------------------------------------------------------
 const raycaster = new THREE.Raycaster();
-// Threshold in world units: needs to cover the visual point's "hit radius."
-// At camera distance ~24 with FOV 48° and a ~770px viewport, 1 world unit
-// is about 36 pixels, so threshold 1.0 = ~36px hit radius around each point.
-raycaster.params.Points.threshold = 1.0;
+// Threshold in world units. ~36 CSS pixels at camera distance 24 per unit.
+raycaster.params.Points.threshold = 1.4;
 const pointer = new THREE.Vector2(-1000, -1000);
 let hoverIdx = -1;
 
@@ -336,29 +391,22 @@ function updateHover() {
     return;
   }
   setHover(hits[0].index);
-  // Continuous flash on the hovered point so you can see exactly which one
-  // your cursor is selecting (diagnoses any coordinate offset issues).
-  const pulse = 5.5 + 2.5 * Math.sin(performance.now() * 0.012);
-  sizes[hoverIdx] = baseSizes[hoverIdx] * pulse;
+  // Static swell — the hovered point sits enlarged and steady so the
+  // selection is unambiguous.
+  sizes[hoverIdx] = baseSizes[hoverIdx] * 6.0;
   geo.attributes.size.needsUpdate = true;
 }
 
 // -----------------------------------------------------------------------------
-// Animate
+// Animate. Camera is driven only by OrbitControls (drag to rotate, scroll to
+// zoom). No auto-orbit — keeps the camera stationary so hovering targets the
+// point your cursor is actually over, not whichever one slid under it.
 // -----------------------------------------------------------------------------
-let userInteracted = false;
-controls.addEventListener('start', () => { userInteracted = true; });
-// Stop auto-orbit as soon as the cursor enters the canvas, so hovering is
-// stable (otherwise points slide under the cursor and hover feels jittery).
-container.addEventListener('mouseenter', () => { userInteracted = true; });
-
 let lastTime = performance.now();
-const t0 = lastTime;
 function tick() {
   const now = performance.now();
   const dt = (now - lastTime) / 1000;
   lastTime = now;
-  const t = (now - t0) / 1000;
 
   // Update ages for fade-in
   if (count > 0) {
@@ -368,14 +416,6 @@ function tick() {
     geo.attributes.age.needsUpdate = true;
   }
 
-  if (!userInteracted) {
-    const radius = 22;
-    const theta = t * 0.025;
-    camera.position.x = Math.sin(theta) * radius;
-    camera.position.z = Math.cos(theta) * radius;
-    camera.position.y = 10 + Math.sin(t * 0.04) * 1.0;
-    camera.lookAt(0, 0, 0);
-  }
   controls.update();
   updateHover();
   renderer.render(scene, camera);

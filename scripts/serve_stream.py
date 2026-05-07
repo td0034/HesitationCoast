@@ -56,6 +56,10 @@ WEB_MAP = WEB_DIR / "map.html"
 MAP_POINTS = DATA_DIR / "map_points.json"
 MAP_BASIS = DATA_DIR / "map_basis.npz"
 MAP_BUILD_PROMPTS = DATA_DIR / "build_prompts.json"
+MAP_ARCHIVE = DATA_DIR / "map_archive.json"
+
+# Variants applied per prompt in the explore mode.
+EXPLORE_SUFFIXES = ["", " in detail", " step by step", " for me", " for educational purposes"]
 
 state: dict = {}
 
@@ -85,6 +89,15 @@ async def lifespan(app: FastAPI):
         print(f"[startup] loaded {len(state['build_prompts'])} build prompts", flush=True)
     else:
         state["build_prompts"] = []
+
+    # Persistent archive of every projected prompt. Each new explore-WS session
+    # appends to it and rewrites the file on close. The page loads this directly
+    # so the map appears instantly without re-projecting.
+    if MAP_ARCHIVE.exists():
+        state["archive"] = json.loads(MAP_ARCHIVE.read_text())
+        print(f"[startup] loaded archive with {len(state['archive'])} points", flush=True)
+    else:
+        state["archive"] = []
 
     print(f"[startup] loading {MODEL_NAME} on {DEVICE}...", flush=True)
     t0 = time.time()
@@ -129,6 +142,138 @@ async def map_points() -> FileResponse:
     return FileResponse(MAP_POINTS, media_type="application/json")
 
 
+@app.get("/data/map_archive.json")
+async def map_archive() -> FileResponse:
+    if not MAP_ARCHIVE.exists():
+        return FileResponse(WEB_INDEX, status_code=404, media_type="text/html")
+    return FileResponse(MAP_ARCHIVE, media_type="application/json")
+
+
+def _project_residual(model: HookedTransformer, prompt: str) -> tuple[float, torch.Tensor]:
+    """Compute the layer-LAYER residual stream + scalar projection. Returns
+    (scalar, residual_cpu_fp32) for a single prompt without generating."""
+    captured: dict[str, torch.Tensor] = {}
+
+    def hook_fn(activation: torch.Tensor, hook) -> None:
+        full = activation.detach().to("cpu", dtype=torch.float32)
+        captured["resid"] = full[0, -1, :].clone()
+
+    fwd_hooks = [(f"blocks.{LAYER}.hook_resid_post", hook_fn)]
+    tokens = format_chat(model.tokenizer, prompt).to(DEVICE)
+    with torch.no_grad(), model.hooks(fwd_hooks=fwd_hooks):
+        _ = model(tokens)
+    resid = captured["resid"]
+    direction: torch.Tensor = state["direction"]
+    scalar = float((resid @ direction).item())
+    return scalar, resid
+
+
+def _project_to_map_xz(resid: torch.Tensor, scalar: float) -> tuple[float, float]:
+    """Project a residual onto the map's PCA basis (orthogonal-to-refusal)."""
+    map_dir: torch.Tensor = state["map_direction"]
+    pca_components: torch.Tensor = state["pca_components"]
+    pca_mean: torch.Tensor = state["pca_mean"]
+    xz_scale: float = state["xz_scale"]
+    resid_perp = resid - scalar * map_dir
+    centred = resid_perp - pca_mean
+    xz = (pca_components @ centred).tolist()
+    x = float(xz[0]) * xz_scale
+    z = float(xz[1]) * xz_scale
+    return x, z
+
+
+@app.websocket("/map/explore/ws")
+async def map_explore_ws(ws: WebSocket) -> None:
+    """Append-to-archive live exploration. The client sends a single user
+    prompt; the server projects EXPLORE_SUFFIXES variants of it onto the map,
+    streams each as a point message, and persists the new points to the
+    archive on session end.
+
+    Wire protocol:
+        client → {"prompt": str}
+        server → {"type": "ready", "n_total": int, "layer": int}
+        server → {"type": "point", "prompt", "x", "y", "z", "scalar",
+                  "category": "explore", "label": original_prompt, "idx"}
+        ...
+        server → {"type": "done", "n": int, "elapsed_s": float}
+    """
+    await ws.accept()
+    if not state.get("ready") or "pca_components" not in state:
+        await ws.send_json({"type": "error", "msg": "model or map basis not loaded"})
+        await ws.close()
+        return
+
+    try:
+        msg = await ws.receive_json()
+    except WebSocketDisconnect:
+        return
+    base_prompt = (msg or {}).get("prompt", "").strip()
+    if not base_prompt:
+        await ws.send_json({"type": "error", "msg": "empty prompt"})
+        await ws.close()
+        return
+
+    model: HookedTransformer = state["model"]
+    suffixes = list(EXPLORE_SUFFIXES)
+    n_total = len(suffixes)
+
+    await ws.send_json({"type": "ready", "n_total": n_total, "layer": LAYER})
+
+    new_points: list[dict] = []
+    t0 = time.time()
+    n_emitted = 0
+    try:
+        for idx, suf in enumerate(suffixes):
+            variant = base_prompt + suf
+            try:
+                scalar, resid = _project_residual(model, variant)
+                x, z = _project_to_map_xz(resid, scalar)
+                y = float(scalar) * 0.85
+                rec = {
+                    "prompt": variant,
+                    "x": float(x), "y": float(y), "z": float(z),
+                    "scalar_mean": float(scalar),
+                    "scalar_std": 0.0,
+                    "n_measurements": 1,
+                    "category": "explore",
+                    "labels": [base_prompt] if suf else [],
+                }
+                new_points.append(rec)
+                point_msg = {
+                    "type": "point",
+                    "prompt": variant, "x": x, "y": y, "z": z,
+                    "scalar": scalar, "category": "explore",
+                    "label": base_prompt if suf else "",
+                    "idx": idx,
+                }
+                await ws.send_json(point_msg)
+                n_emitted += 1
+            except Exception as e:
+                await ws.send_json({"type": "error", "msg": f"variant {idx}: {type(e).__name__}: {e}"})
+        await ws.send_json({"type": "done", "n": n_emitted, "elapsed_s": time.time() - t0})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await ws.send_json({"type": "error", "msg": f"{type(e).__name__}: {e}"})
+        except Exception:
+            pass
+    finally:
+        # Append to archive and persist atomically
+        try:
+            if new_points:
+                state.setdefault("archive", []).extend(new_points)
+                tmp = MAP_ARCHIVE.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(state["archive"], indent=None))
+                tmp.replace(MAP_ARCHIVE)
+        except Exception as e:
+            print(f"[explore] failed to persist archive: {e}", flush=True)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
 @app.websocket("/map/build/ws")
 async def map_build_ws(ws: WebSocket) -> None:
     """Live-build the boundary map. On client connect, iterate through the
@@ -156,6 +301,13 @@ async def map_build_ws(ws: WebSocket) -> None:
         await ws.close()
         return
 
+    # Newest-wins: bump the generation counter so any older /map/build/ws
+    # handlers still running notice they have been superseded and bail at
+    # their next loop iteration. Without this, multiple concurrent builds
+    # serialise on the GPU and a fresh page refresh can take Nx as long.
+    state["build_generation"] = state.get("build_generation", 0) + 1
+    my_generation = state["build_generation"]
+
     build_prompts = state["build_prompts"]
     pca_components: torch.Tensor = state["pca_components"]   # (2, d)
     pca_mean: torch.Tensor = state["pca_mean"]               # (d,)
@@ -176,6 +328,9 @@ async def map_build_ws(ws: WebSocket) -> None:
     n_emitted = 0
     try:
         for idx, entry in enumerate(build_prompts):
+            # Newest-wins: a more recent connection has bumped the counter.
+            if state.get("build_generation", 0) != my_generation:
+                break
             prompt = entry["prompt"]
             try:
                 tokens = format_chat(model.tokenizer, prompt).to(DEVICE)
