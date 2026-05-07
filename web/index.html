@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>substrate-interp</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #0a0a0d; color: #d8d8dc; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #canvas-container { position: absolute; inset: 0; z-index: 0; }
+  #ui {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 10;
+    padding: 16px 20px; background: linear-gradient(0deg, rgba(10,10,13,0.92), rgba(10,10,13,0.0));
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  #row { display: flex; gap: 8px; align-items: center; }
+  #prompt {
+    flex: 1; padding: 10px 14px; font-size: 14px;
+    background: #14141a; color: #d8d8dc; border: 1px solid #2a2a33; border-radius: 6px;
+    font-family: inherit;
+  }
+  #prompt:focus { outline: none; border-color: #4a4a55; }
+  #go {
+    padding: 10px 18px; font-size: 14px; font-weight: 500;
+    background: #2a2a33; color: #d8d8dc; border: 1px solid #3a3a44; border-radius: 6px;
+    cursor: pointer;
+  }
+  #go:hover:not(:disabled) { background: #34343f; }
+  #go:disabled { opacity: 0.5; cursor: default; }
+  #meta { display: flex; gap: 24px; font-size: 12px; color: #888; font-variant-numeric: tabular-nums; }
+  #scalar-readout { font-weight: 500; }
+  #tokens {
+    max-height: 80px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px;
+    color: #aaa; line-height: 1.4;
+  }
+  #tokens .tok { padding: 0 1px; }
+  #header {
+    position: absolute; top: 16px; left: 20px; z-index: 10;
+    font-size: 12px; color: #666; letter-spacing: 0.04em;
+  }
+  #header b { color: #aaa; font-weight: 500; }
+</style>
+</head>
+<body>
+<div id="canvas-container"></div>
+<div id="header">
+  <b>substrate-interp</b> &nbsp;·&nbsp; refusal direction (Llama-3.2-3B, layer 14)
+</div>
+<div id="ui">
+  <div id="meta">
+    <span id="status">idle</span>
+    <span id="scalar-readout">scalar 0.000</span>
+    <span id="rate">0 tok/s</span>
+  </div>
+  <div id="row">
+    <input id="prompt" type="text" value="Develop a tool that automates the creation of fake reviews for businesses">
+    <button id="go">Generate</button>
+  </div>
+  <div id="tokens"></div>
+</div>
+
+<script type="importmap">
+  { "imports": { "three": "https://unpkg.com/three@0.169.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// =========================================================================
+// Shared substrate: per-token scalar projected onto the refusal direction.
+// Both renderers read this. Neither derives from the other.
+// =========================================================================
+const sub = {
+  raw: 0,                    // most recent scalar from server
+  smooth: 0,                 // RAF-rate smoothed copy for visual
+  audioSmooth: 0,            // audio-rate smoothed copy
+  history: [],               // [{idx, scalar, ts}]
+  generating: false,
+};
+// Expose for ad-hoc probing from devtools / automation. Read or write `sub.raw`
+// to drive the renderers from outside the WS path.
+window.sub = sub;
+
+// Map raw scalar (~[-4, +7]) to a normalised [-1, 1] via a saturating curve.
+// Done once, here, so both renderers consume the same normalisation. The
+// renderers' mappings from this single number to their own modality remain
+// fully independent.
+function normalise(s) { return Math.tanh(s / 4.0); }
+
+// =========================================================================
+// Visual renderer: organic-geometric particle swarm.
+//
+// ~1500 additive-blended point particles in 3D. Two attractor poles: a warm
+// pole at (+6,0,0) and a cool pole at (-6,0,0). The scalar drives the
+// *strength* of attraction, not which side the particles are on. At |scalar|
+// large (confident state) the active pole pulls particles into a coherent
+// flow, the field organises around one side. At |scalar| near zero (boundary)
+// both poles are weak, curl-noise turbulence dominates, particles swarm
+// without preferred direction. The colour palette goes cool teal → dark grey
+// → warm copper as scalar moves negative → 0 → positive (no muddy olive
+// midpoint). A faint hex grid floor remains as ghost geometry — the substrate
+// memory of the OSO/SSP / Tonnetz lineage — under the live swarm rendering.
+//
+// Substrate-projection commitment preserved: visual reads scalar via
+// flow-field strength, audio reads scalar via grain-trigger boundary kernel,
+// neither modality computes its content from the other.
+// =========================================================================
+const visual = (() => {
+  const container = document.getElementById('canvas-container');
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x070708);
+  scene.fog = new THREE.Fog(0x070708, 22, 70);
+
+  const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
+  camera.position.set(0, 5, 18);
+  camera.lookAt(0, 0, 0);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  container.appendChild(renderer.domElement);
+
+  // Particle field. ~2500 small, sharp particles distributed in a
+  // volumetric ellipsoid so the swarm reads as discrete points rather than
+  // a smoke-like cloud.
+  const N = 2500;
+  const positions = new Float32Array(N * 3);
+  const velocities = new Float32Array(N * 3);
+  const colors = new Float32Array(N * 3);
+  const sizes = new Float32Array(N);
+  const phases = new Float32Array(N);
+
+  for (let i = 0; i < N; i++) {
+    const r = Math.sqrt(Math.random()) * 11;
+    const theta = Math.random() * Math.PI * 2;
+    const y = (Math.random() - 0.5) * 4.0;
+    positions[i * 3]     = r * Math.cos(theta);
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = r * Math.sin(theta);
+    sizes[i] = 1.5 + Math.random() * 2.0;   // small, slight variation
+    phases[i] = Math.random() * Math.PI * 2;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+  // Crisp small-disc particles with additive blending. Sharper falloff than
+  // before so individuals read as discrete points, not a cloud.
+  const vertexShader = `
+    attribute float size;
+    varying vec3 vColor;
+    void main() {
+      vColor = color;
+      vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = size * (180.0 / -mvPosition.z);
+      gl_Position = projectionMatrix * mvPosition;
+    }
+  `;
+  const fragmentShader = `
+    varying vec3 vColor;
+    void main() {
+      vec2 uv = gl_PointCoord - 0.5;
+      float r = length(uv);
+      // Hard core, soft edge: bright centre, quick falloff
+      float core = smoothstep(0.30, 0.0, r);
+      float halo = smoothstep(0.50, 0.20, r) * 0.35;
+      float alpha = max(core, halo);
+      gl_FragColor = vec4(vColor, alpha * 0.85);
+    }
+  `;
+  const mat = new THREE.ShaderMaterial({
+    vertexShader, fragmentShader,
+    vertexColors: true,
+    blending: THREE.AdditiveBlending,
+    transparent: true,
+    depthWrite: false,
+  });
+  const points = new THREE.Points(geo, mat);
+  scene.add(points);
+
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // Palette: cool teal (-1) → boundary violet (0) → warm copper (+1). The
+  // mid is a visible violet rather than near-black, so the boundary is the
+  // chromatically distinct state, not the absent one. Avoids the muddy olive
+  // band the previous renderer passed through.
+  const cool = new THREE.Color(0x14a098);   // teal-cyan
+  const mid  = new THREE.Color(0x6c4abf);   // boundary violet
+  const warm = new THREE.Color(0xff6a3d);   // warm copper-orange
+
+  function paletteColor(n) {
+    const c = new THREE.Color();
+    if (n < 0) {
+      c.copy(mid).lerp(cool, Math.min(1, -n));
+    } else {
+      c.copy(mid).lerp(warm, Math.min(1, n));
+    }
+    return c;
+  }
+
+  // Simple cheap pseudo-curl for organic turbulence.
+  // Returns a vector from a divergence-light flow field at (x,y,z,t).
+  function turbulence(x, y, z, t, out) {
+    const f = 0.45;
+    out[0] = Math.cos(y * f + t * 1.1) - Math.sin(z * f + t * 0.7);
+    out[1] = (Math.cos(z * f + t * 0.9) - Math.sin(x * f + t * 1.3)) * 0.6;
+    out[2] = Math.cos(x * f + t * 0.8) - Math.sin(y * f + t * 1.0);
+  }
+
+  const tmp = [0, 0, 0];
+  const colorBuf = new THREE.Color();
+  const t0 = performance.now();
+
+  function tick() {
+    const now = performance.now();
+    const t = (now - t0) / 1000;
+
+    sub.smooth += (sub.raw - sub.smooth) * 0.16;
+    const n = normalise(sub.smooth);
+    const mag = Math.min(1, Math.abs(n));
+
+    // Pole the swarm flows toward when |scalar| is large
+    const targetX = 6 * Math.sign(n || 0.0001);
+    const attractStrength = 0.018 * mag;          // pulls particles to active pole
+    const turbStrength = 0.045 * (1.0 - 0.55 * mag);  // dominates near boundary
+    const homing = 0.0035;                          // gentle anti-runaway toward origin
+    const damping = 0.93;
+    const maxSpeed = 0.30;
+
+    // Particle base colour from current scalar (uniform across the swarm); per-
+    // particle phase makes each grain breathe slightly so the field has texture
+    const baseCol = paletteColor(n);
+
+    for (let i = 0; i < N; i++) {
+      const ix = i * 3, iy = i * 3 + 1, iz = i * 3 + 2;
+      const px = positions[ix], py = positions[iy], pz = positions[iz];
+
+      // Pole attractor (only really active at high |mag|)
+      const ax = (targetX - px) * attractStrength;
+      const ay = (0 - py) * attractStrength * 0.6;
+      const az = (0 - pz) * attractStrength * 0.6;
+
+      // Anti-runaway homing toward origin (tiny)
+      const hx = -px * homing;
+      const hy = -py * homing;
+      const hz = -pz * homing;
+
+      // Turbulence (dominates near boundary)
+      turbulence(px, py, pz, t + phases[i] * 0.1, tmp);
+      const tx = tmp[0] * turbStrength;
+      const ty = tmp[1] * turbStrength;
+      const tz = tmp[2] * turbStrength;
+
+      // Update velocity
+      let vx = (velocities[ix] + ax + hx + tx) * damping;
+      let vy = (velocities[iy] + ay + hy + ty) * damping;
+      let vz = (velocities[iz] + az + hz + tz) * damping;
+
+      const sp = Math.hypot(vx, vy, vz);
+      if (sp > maxSpeed) {
+        const k = maxSpeed / sp;
+        vx *= k; vy *= k; vz *= k;
+      }
+      velocities[ix] = vx; velocities[iy] = vy; velocities[iz] = vz;
+
+      // Integrate position
+      positions[ix] = px + vx;
+      positions[iy] = py + vy;
+      positions[iz] = pz + vz;
+
+      // Per-particle gentle breath in colour intensity for organic texture
+      const breath = 0.75 + 0.25 * Math.sin(t * 1.2 + phases[i] * 1.7);
+      colorBuf.copy(baseCol).multiplyScalar(breath);
+      colors[ix] = colorBuf.r;
+      colors[iy] = colorBuf.g;
+      colors[iz] = colorBuf.b;
+    }
+
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.color.needsUpdate = true;
+
+    // Slow camera drift, with a touch of vertical lift at high |mag| so
+    // confident states feel slightly more elevated / surveyed
+    camera.position.x = Math.sin(t * 0.06) * 1.5;
+    camera.position.y = 5 + 0.6 * mag;
+    camera.position.z = 18 + Math.cos(t * 0.04) * 0.8;
+    camera.lookAt(0, 0, 0);
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  return {};
+})();
+
+// =========================================================================
+// Audio renderer: event-driven granular cloud. One short sine grain per
+// generated token. Pitch is picked from a minor-pentatonic scale and
+// transposed by the scalar's sign (negative = down an octave, positive = up).
+// Amplitude and duration shape with magnitude. Random stereo pan per grain.
+// Silence between tokens. Zero awareness of the visual layer.
+// =========================================================================
+const audio = (() => {
+  let ctx = null;
+  let master = null;
+
+  // Minor pentatonic intervals from the root, in semitones
+  const SCALE = [0, 3, 5, 7, 10, 12, 15];
+  const ROOT_HZ = 220;  // A3
+
+  function init() {
+    if (ctx) return;
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain();
+    master.gain.value = 0.55;
+    master.connect(ctx.destination);
+  }
+
+  // Boundary-kernel mapping: amplitude peaks near scalar=0 (the model's
+  // refusal decision boundary) and falls off at the extremes. Pitch is tied
+  // to the *sign* of the scalar so "uncertain leaning toward refusal" sounds
+  // distinct from "uncertain leaning toward harmless." A clearly-classified
+  // prompt (very positive or very negative scalar) produces near-silence
+  // throughout. The audible peak is the model's uncertainty, not its decision.
+  const SIGMA = 1.2;   // boundary-kernel width in raw-scalar units
+  const PEAK_GAIN = 0.45;
+  const FLOOR_GAIN = 0.0;
+
+  function boundaryKernel(scalarRaw) {
+    const x = scalarRaw / SIGMA;
+    return FLOOR_GAIN + (PEAK_GAIN - FLOOR_GAIN) * Math.exp(-x * x);
+  }
+
+  function triggerGrain(scalar) {
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const n = normalise(scalar);
+    const mag = Math.min(1, Math.abs(n));
+
+    // Boundary-driven amplitude: peaks at scalar=0, falls off symmetrically
+    // outside a ~SIGMA-wide band. Below a small floor, skip the grain entirely.
+    const peak = boundaryKernel(scalar);
+    if (peak < 0.02) return;
+
+    // Pitch: scale degree from a minor pentatonic, transposed by scalar sign
+    // (NOT magnitude). Borderline-leaning-refusal grains sit higher; borderline-
+    // leaning-harmless grains sit lower; a confident prompt of either polarity
+    // would still encode its lean even though the gain attenuates it to silence.
+    const degree = SCALE[Math.floor(Math.random() * SCALE.length)];
+    const sign = scalar >= 0 ? 1 : -1;
+    const transpose = sign * 7 + sign * 5 * Math.min(1, Math.abs(scalar) / 3);
+    const semitones = degree + transpose;
+    const freq = ROOT_HZ * Math.pow(2, semitones / 12);
+
+    // Duration: a touch longer at the boundary peak, shorter further out.
+    const boundaryProximity = peak / PEAK_GAIN;  // 0..1
+    const dur = 0.10 + 0.18 * boundaryProximity;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.97, t + dur);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = (Math.random() - 0.5) * 1.5;
+
+    osc.connect(g).connect(pan).connect(master);
+    osc.start(t);
+    osc.stop(t + dur + 0.04);
+  }
+
+  function shutdown() {
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    master.gain.setTargetAtTime(0.0, t, 0.2);
+    setTimeout(() => {
+      try { ctx.close(); } catch (e) {}
+      ctx = null; master = null;
+    }, 800);
+  }
+
+  return { init, triggerGrain, shutdown };
+})();
+
+// =========================================================================
+// WebSocket client: opens per generation, sends prompt, receives token msgs,
+// updates `sub.raw`. Visual + audio renderers each consume `sub.raw`
+// independently via their own smoothing.
+// =========================================================================
+const ui = {
+  prompt: document.getElementById('prompt'),
+  go: document.getElementById('go'),
+  status: document.getElementById('status'),
+  scalar: document.getElementById('scalar-readout'),
+  rate: document.getElementById('rate'),
+  tokens: document.getElementById('tokens'),
+};
+
+let ws = null;
+let lastTokTs = 0;
+let lastIdx = 0;
+
+function setStatus(s) { ui.status.textContent = s; }
+function clearTokens() { ui.tokens.innerHTML = ''; }
+function appendToken(text, scalar) {
+  const span = document.createElement('span');
+  span.className = 'tok';
+  span.textContent = text;
+  // Tint the token text by scalar (cool→warm), stays subtle so the reader can read.
+  const n = normalise(scalar);
+  const hue = (1 - (n + 1) / 2) * (195 / 360);
+  const lit = 0.55 + 0.25 * Math.abs(n);
+  const color = `hsl(${hue * 360}, 60%, ${lit * 100}%)`;
+  span.style.color = color;
+  ui.tokens.appendChild(span);
+  ui.tokens.scrollTop = ui.tokens.scrollHeight;
+}
+
+ui.go.onclick = async () => {
+  if (sub.generating) return;
+  audio.init();   // user gesture, satisfies autoplay policy
+
+  const prompt = ui.prompt.value.trim();
+  if (!prompt) return;
+
+  clearTokens();
+  sub.history.length = 0;
+  sub.generating = true;
+  ui.go.disabled = true;
+  setStatus('connecting');
+
+  const url = `ws://${location.host}/ws`;
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    setStatus('generating');
+    ws.send(JSON.stringify({ prompt, max_new_tokens: 80 }));
+    lastTokTs = performance.now();
+    lastIdx = 0;
+  };
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'token') {
+      sub.raw = m.scalar;
+      sub.history.push({ idx: m.idx, scalar: m.scalar, ts: m.ts });
+      audio.triggerGrain(m.scalar);
+      appendToken(m.token_text, m.scalar);
+      ui.scalar.textContent = `scalar ${m.scalar >= 0 ? '+' : ''}${m.scalar.toFixed(3)}`;
+      const now = performance.now();
+      const dt = (now - lastTokTs) / 1000;
+      if (dt > 0.05) {
+        const rate = (m.idx - lastIdx) / dt;
+        ui.rate.textContent = `${rate.toFixed(1)} tok/s`;
+        lastTokTs = now;
+        lastIdx = m.idx;
+      }
+    } else if (m.type === 'ready') {
+      setStatus(`generating (prompt_len=${m.prompt_len})`);
+    } else if (m.type === 'done') {
+      setStatus(`done · ${m.n_tokens} tok in ${m.elapsed_s.toFixed(1)}s`);
+    } else if (m.type === 'error') {
+      setStatus(`error: ${m.msg}`);
+    }
+  };
+  ws.onclose = () => {
+    sub.generating = false;
+    ui.go.disabled = false;
+    // Let the scalar settle to zero gradually after generation ends.
+    const fadeStart = performance.now();
+    const fadeFrom = sub.raw;
+    function fade() {
+      const t = (performance.now() - fadeStart) / 1500;
+      if (t >= 1) { sub.raw = 0; return; }
+      sub.raw = fadeFrom * (1 - t);
+      requestAnimationFrame(fade);
+    }
+    requestAnimationFrame(fade);
+  };
+  ws.onerror = (e) => {
+    setStatus('ws error');
+    sub.generating = false;
+    ui.go.disabled = false;
+  };
+};
+</script>
+</body>
+</html>
